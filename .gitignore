@@ -1,0 +1,12 @@
+# Private to each PC: never commit these
+vault.db*
+workspaces.json
+rules/*.local.md
+workspaces.json.*
+index/
+mirror/
+mirror-*/
+hook-errors.log
+*.bak*
+*.tmp
+__pycache__/

@@ -1,0 +1,9 @@
+{
+  "_about": "See docs/workspaces.md. New workspaces add themselves the first time Claude Code starts in them.",
+  "skip": ["node_modules", ".git", "build", "build-*", "dist", ".docker", "__pycache__", "bin", "obj", "out", "vcpkg*", ".venv", "venv", "*.bak*", "*backup*"],
+  "never_add": [],
+  "stop_words": [],
+  "load_guard": true,
+  "mouse_guard": [],
+  "workspaces": {}
+}
