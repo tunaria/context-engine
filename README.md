@@ -67,7 +67,7 @@ python load_guard.py                   heavy jobs running now
 
 ## Know this before you use it
 
-- **Your chats are stored a second time.** The index in `index/ce.db` holds them as readable text. Known password and key formats are removed first, but no filter catches everything. Keep the folder private.
+- **Your chats are stored a second time.** The index in `index/ce.db` holds them as readable text. Known password and key formats are removed first, but no filter catches everything. A chat you delete stays in the index: `ce.py prune` counts those, `ce.py prune --yes` removes them. Keep the folder private.
 - **The vault prevents accidents. It is not a wall.** Passwords are encrypted for your Windows account, and no command prints them. Any program running as you, Claude included, could still get at them. A password is also visible to your other programs while a `plink` command runs.
 - **The command guard is a safety net.** It reads the text of a command, so it can miss an unusual one, or refuse a harmless one that only mentions `plink`.
 - **Never upload** `vault.db`, `index/`, `mirror/` or `workspaces.json`. The included `.gitignore` leaves them out.
@@ -83,6 +83,7 @@ python load_guard.py                   heavy jobs running now
 ```
 python tests/test_guard.py
 python tests/test_load_guard.py
+python tests/test_index.py
 python tests/test_install.py
 ```
 
