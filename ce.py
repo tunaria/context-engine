@@ -2,6 +2,7 @@
 
   ce.py reindex [--all]         update the search index (idle priority, incremental)
   ce.py search WORDS [--all | --project NAME] [-n N]
+  ce.py prune [--yes]           count (or remove) chats in the index whose file was deleted
   ce.py brief                   one-page "where we are" for the current workspace
   ce.py vault list|set NAME|rm NAME|unlock NAME
   ce.py run NAME -- plink ...   run a command with a stored password (never printed)
@@ -93,6 +94,10 @@ def vault_values():
     return out
 
 # ---------------------------------------------------------------- redaction
+# The lines after a private key's header: key text, line ends (also written as \\n), header fields and line numbers.
+# Ordinary words stop it, so a page that only mentions the header line keeps its text.
+_KEY_BODY = (r'(?:\s|\\[nr]|\d{1,6}(?:\t|\u2192|[:|])|(?:Proc-Type|DEK-Info|Comment|Version): [^\r\n]*|[A-Za-z0-9+/=]{16,})+'
+             r'(?:[A-Za-z0-9+/=]{1,15}\Z)?')
 _PATS = [
     r'gh[pousr]_[A-Za-z0-9]{36}', r'github_pat_\w{40,}',
     r'[MN][\w-]{23,25}\.[\w-]{6}\.[\w-]{27,}',
@@ -102,6 +107,15 @@ _PATS = [
     r'(?i)(?<=mysql_root_password=)\S+',
     r'(?i)((?:password|passwd|secret|api_?key|token)["\']?\s*[:=]\s*["\'])[^"\'\s$]{6,}(?=["\'])',
     r'-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]{20,}?-----END [A-Z ]*PRIVATE KEY-----',
+    r'-----BEGIN [A-Z ]*PRIVATE KEY-----' + _KEY_BODY,                         # a key whose END line is missing
+    r'(Private-Lines: \d+)' + _KEY_BODY,                                       # PuTTY .ppk
+    r'\bsk-(?:ant|proj|svcacct|admin)-[\w-]{20,}', r'\bsk-[A-Za-z0-9]{32,}\b',  # Anthropic, OpenAI
+    r'\bhf_[A-Za-z0-9]{30,}\b',                                               # Hugging Face
+    r'(?i)(\bauthorization["\']?\s*[:=]\s*["\']?(?:bearer|basic|token)\s+)[^\s"\'$<]{8,}',
+    r'(?i)(\b(?:set-)?cookie["\']?\s*:\s*["\']?)(?=[\w.-]+=)[^\r\n"\']{8,}',
+    # PASSWORD=value and "password: value" lines without quotes. A $VARIABLE or <placeholder> is kept.
+    r'(?i)((?:password|passwd|secret|api_?key|token)=)(?![$<{(\[%])[^\s"\'`]{6,}',
+    r'(?im)^([ \t]*[\w-]*(?:password|passwd|secret|api_?key|token):[ \t]+)(?![$<{(\[%])(?=\S*\d)[^\s"\'`]{8,}(?=[ \t]*$)',
     r'\b(?:AKIA|ASIA)[0-9A-Z]{16}\b',                                          # AWS access key ids
     r'(?<![A-Za-z0-9/+])(?![0-9a-fA-F]{40})[A-Za-z0-9/+]{40}(?![A-Za-z0-9/+=])(?=[`"\'\s]|$)',   # AWS secret keys, other 40-char keys
     r'\b(?:sk|rk|pk)_live_[A-Za-z0-9]{16,}\b',                                 # Stripe
@@ -119,6 +133,12 @@ def redact(s, values=()):
         s = rx.sub(lambda m: (m.group(1) if m.lastindex else '') + '[redacted]', s)
     return s
 
+CLEAN_WINDOW = 65536                           # how much of a long text is cleaned before it is cut
+
+def clip(s, n, values=()):
+    """Clean first, cut second: cutting first can remove the part of a secret its pattern needs."""
+    return redact(s[:max(n, CLEAN_WINDOW)], values)[:n]
+
 # ---------------------------------------------------------------- index
 def db():
     os.makedirs(IDX, exist_ok=True)
@@ -133,7 +153,7 @@ def db():
     return c
 
 def _texts(o):
-    """Yield (kind, text) for one transcript record."""
+    """Yield (kind, text) for one transcript record. The text is whole and not cleaned: see indexed_text."""
     t = o.get('type')
     if t not in ('user', 'assistant'):
         return
@@ -149,13 +169,101 @@ def _texts(o):
             i = b.get('input') or {}
             s = i.get('command') or i.get('file_path') or i.get('prompt') or i.get('pattern') or ''
             if s:
-                yield 'tool', '%s: %s' % (b.get('name'), s[:3000])
+                yield 'tool', '%s: %s' % (b.get('name'), s)
         elif bt == 'tool_result':
             c = b.get('content')
             if isinstance(c, list):
                 c = ' '.join(x.get('text', '') for x in c if isinstance(x, dict))
             if c:
-                yield 'result', str(c)[:1500]
+                yield 'result', str(c)
+
+KEEP = {'tool': 3000, 'result': 1500}          # characters stored of a command and of its output
+BATCH = 2000                                   # rows written at a time
+REDACT_VERSION = 1                             # raise it when _PATS gains a pattern: stored rows are cleaned again, once
+
+def indexed_text(kind, text, values=()):
+    return clip(text, KEEP[kind], values) if kind in KEEP else redact(text, values)
+
+def index_chat(c, f, off, lines, project, values):
+    """Add the new part of one chat. Read line by line and saved with its position every BATCH rows, so memory use
+    does not grow with the file and an interrupted run goes on where it stopped. Returns the rows added."""
+    added, rows = 0, []
+    def save():
+        c.executemany('insert into docs(text,project,kind,src,ts) values(?,?,?,?,?)', rows)
+        c.execute('insert or replace into files values(?,?,?)', (f, off, lines))
+        c.commit()
+        n = len(rows)
+        rows.clear()
+        return n
+    with open(f, 'rb') as fh:
+        fh.seek(off)
+        for raw in fh:
+            if not raw.endswith(b'\n'):
+                break                            # still being written: next time
+            off += len(raw)
+            if raw == b'\n':
+                continue
+            lines += 1
+            try:
+                o = json.loads(raw)
+            except ValueError:
+                continue
+            for kind, text in _texts(o):
+                if text.strip():
+                    rows.append((indexed_text(kind, text, values), project, kind, '%s#%d' % (f, lines), o.get('timestamp') or ''))
+            if len(rows) >= BATCH:
+                added += save()
+    return added + save()
+
+def _shrink(c):
+    try:
+        c.execute('vacuum')
+        c.execute('pragma wal_checkpoint(truncate)')
+    except sqlite3.OperationalError:             # disk nearly full, or a search is reading: the rows are clean anyway
+        pass
+
+def reclean(c, values):
+    """Clean the rows stored by an older version with today's patterns. Runs once per REDACT_VERSION."""
+    if c.execute('pragma user_version').fetchone()[0] >= REDACT_VERSION:
+        return 0
+    last, changed = 0, 0
+    while True:
+        rows = c.execute('select rowid, text from docs where rowid > ? order by rowid limit ?', (last, BATCH)).fetchall()
+        if not rows:
+            break
+        last = rows[-1][0]
+        new = [(t, rid) for rid, old in rows for t in (redact(old, values),) if t != old]
+        c.executemany('update docs set text=? where rowid=?', new)
+        c.commit()
+        changed += len(new)
+    if changed:
+        c.execute("insert into docs(docs) values('optimize')")   # drops the old words from the search tables
+    c.execute('pragma user_version=%d' % REDACT_VERSION)
+    c.commit()
+    if changed:
+        _shrink(c)                               # and the old text from the file's free pages
+    return changed
+
+def prune(yes=False):
+    """Chats whose file is gone. Claude Code removes old chats by itself, so this is never automatic: the index may
+    hold the only copy."""
+    if not os.path.isdir(PROJECTS):
+        return 'chat folder not found, nothing changed: %s' % PROJECTS
+    c = db()
+    gone = set(p for (p,) in c.execute("select path from files where path not like 'mem:%' and path not like 'kb:%'")
+               if not os.path.exists(p))
+    rids = [(rid,) for rid, src in c.execute("select rowid, src from docs where kind not in ('doc','code','memory')")
+            if src.rsplit('#', 1)[0] in gone] if gone else []
+    if not yes:
+        return '%d deleted chats, %d pieces still in the index. Remove them for good: ce.py prune --yes' % (len(gone), len(rids))
+    c.executemany('delete from docs where rowid=?', rids)
+    c.executemany('delete from files where path=?', [(p,) for p in gone])
+    c.commit()
+    if gone:
+        c.execute("insert into docs(docs) values('optimize')")
+        c.commit()
+        _shrink(c)
+    return 'removed %d deleted chats, %d pieces' % (len(gone), len(rids))
 
 def reindex(all_files=False):
     # One update at a time, held by the operating system for as long as this process lives.
@@ -171,6 +279,7 @@ def reindex(all_files=False):
         ctypes.windll.kernel32.SetPriorityClass(ctypes.windll.kernel32.GetCurrentProcess(), 0x40)  # idle
         c = db()
         values = vault_values()
+        reclean(c, values)
         known = dict((p, (o, n)) for p, o, n in c.execute("select path,offset,lines from files where path not like 'mem:%'"))
         added = 0
         for f in glob.glob(os.path.join(PROJECTS, '**', '*.jsonl'), recursive=True):
@@ -186,26 +295,7 @@ def reindex(all_files=False):
             if size <= off:
                 continue
             project = os.path.relpath(f, PROJECTS).split(os.sep)[0]
-            with open(f, 'rb') as fh:
-                fh.seek(off)
-                data = fh.read()
-            end = data.rfind(b'\n') + 1
-            rows = []
-            for raw in data[:end].split(b'\n'):
-                if not raw:
-                    continue
-                lines += 1
-                try:
-                    o = json.loads(raw)
-                except ValueError:
-                    continue
-                for kind, text in _texts(o):
-                    if text.strip():
-                        rows.append((redact(text, values), project, kind, '%s#%d' % (f, lines), o.get('timestamp') or ''))
-            c.executemany('insert into docs(text,project,kind,src,ts) values(?,?,?,?,?)', rows)
-            c.execute('insert or replace into files values(?,?,?)', (f, off + end, lines))
-            c.commit()
-            added += len(rows)
+            added += index_chat(c, f, off, lines, project, values)
             time.sleep(0.02)
         # Memory files: re-read only when changed. Each one's row id is kept in `files` under "mem:<path>"
         # (offset = mtime, lines = row id), so an update deletes by row id instead of scanning the whole index.
@@ -266,7 +356,7 @@ SRV_INTERVAL = 3600                     # server copies: at most hourly
 KB_MAX = 2 * 1024 * 1024                # bigger files are skipped
 DOC_EXT = ('.md', '.markdown', '.txt')
 CODE_EXT = ('.cpp', '.cc', '.c', '.h', '.hpp', '.lua', '.py', '.js', '.mjs', '.cjs', '.ts', '.pl', '.pm', '.sh', '.ps1', '.sql')
-SECRET_NAME = re.compile(r'(?i)(^\.env|\.env$|secret|credential|password|passwd|token|\.pem$|\.key$|id_rsa|vault)')
+SECRET_NAME = re.compile(r'(?i)(^\.env|\.env$|secret|credential|password|passwd|token|api[ _.-]?key|cookies?\.(?:txt|md|markdown)$|\.pem$|\.key$|id_rsa|vault)')
 GIT_SRC = re.compile(r'^(.+?)@(origin/[^:]+):(.+)$')
 SYM_RX = [
     re.compile(r'^\s*RULE_[A-Z]+\(\s*(\w+)\s*,\s*(\w+)'),
@@ -748,13 +838,13 @@ def brief(cwd, transcript=None, session=None, short=False):
                         repos.append(r)
             elif kind == 'user' and not o.get('isMeta') and not text.lstrip().startswith('<') \
                     and 'SYSTEM NOTIFICATION' not in text[:200] and 'agent-message' not in text[:300]:
-                msgs.append((o.get('timestamp', '')[:16], ' '.join(text.split())[:320]))
+                msgs.append((o.get('timestamp', '')[:16], clip(' '.join(text.split()), 320, values)))
     if session:
         try:
             st = json.load(open(os.path.join(STATE, session + '.json'), encoding='utf-8'))
             if st.get('background_tasks'):
                 L.append('\nBackground jobs when I last stopped (%s):' % st.get('at'))
-                L += ['  - ' + json.dumps(t)[:300] for t in st['background_tasks']]
+                L += ['  - ' + clip(json.dumps(t), 300, values) for t in st['background_tasks']]
         except (OSError, ValueError):
             pass
     if repos:
@@ -1089,6 +1179,8 @@ def main():
                 pass
     elif cmd == 'reindex':
         print(reindex('--all' in a))
+    elif cmd == 'prune':
+        print(prune('--yes' in a))
     elif cmd == 'search':
         n = int(a[a.index('-n') + 1]) if '-n' in a else 10
         proj = None if '--all' in a else (a[a.index('--project') + 1] if '--project' in a else project_for(os.environ.get('CLAUDE_PROJECT_DIR') or os.getcwd()))
